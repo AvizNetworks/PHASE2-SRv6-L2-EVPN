@@ -1528,6 +1528,21 @@ const struct frr_yang_module_info frr_isisd_info = {
 			}
 		},
 		{
+			.xpath = "/frr-interface:lib/interface/frr-isisd:isis/srv6-end-x-sid",
+			.cbs = {
+				.cli_show = cli_show_isis_srv6_end_x_sid,
+				.create = lib_interface_isis_srv6_end_x_sid_create,
+				.destroy = lib_interface_isis_srv6_end_x_sid_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-isisd:isis/srv6-end-x-sid/sid",
+			.cbs = {
+				.modify = lib_interface_isis_srv6_end_x_sid_sid_modify,
+				.destroy = lib_interface_isis_srv6_end_x_sid_sid_destroy,
+			}
+		},
+		{
 			.xpath = "/frr-interface:lib/interface/frr-isisd:isis/mpls/ldp-sync",
 			.cbs = {
 				.cli_show = cli_show_isis_mpls_if_ldp_sync,

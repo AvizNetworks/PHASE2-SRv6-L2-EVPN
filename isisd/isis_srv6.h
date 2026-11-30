@@ -10,6 +10,7 @@
 #ifndef _FRR_ISIS_SRV6_H
 #define _FRR_ISIS_SRV6_H
 
+#include "lib/if.h"
 #include "lib/srv6.h"
 #include "isisd/isis_tlvs.h"
 
@@ -17,6 +18,9 @@
 #define ISIS_DEFAULT_SRV6_MAX_END_POP_MSD  3
 #define ISIS_DEFAULT_SRV6_MAX_H_ENCAPS_MSD 2
 #define ISIS_DEFAULT_SRV6_MAX_END_D_MSD	   5
+
+struct isis_circuit;
+struct isis_adjacency;
 
 #define IS_SRV6_ENABLED(area) ((area) && (area)->srv6db.config.enabled)
 
@@ -108,6 +112,39 @@ struct srv6_adjacency {
 	struct isis_adjacency *adj;
 };
 
+/* State of a manually configured End.X SID */
+enum isis_srv6_endx_cfg_state {
+	/* Waiting for the adjacency or for the SID Manager */
+	ISIS_SRV6_ENDX_CFG_PENDING = 0,
+	/* The SID Manager granted the SID */
+	ISIS_SRV6_ENDX_CFG_ALLOCATED,
+	/* The SID Manager refused the SID: no End.X SID is advertised */
+	ISIS_SRV6_ENDX_CFG_FAILED,
+};
+
+/*
+ * Manually configured End.X SID of one neighbor on a circuit. Neighbors
+ * without an entry get an automatically allocated End.X SID.
+ */
+struct isis_srv6_endx_cfg {
+	/* System-id of the neighbor the SID is bound to */
+	uint8_t neighbor_sysid[ISIS_SYS_ID_LEN];
+
+	/* Configured SID value */
+	struct in6_addr sid;
+
+	enum isis_srv6_endx_cfg_state state;
+
+	/*
+	 * SID Manager context used by the last request. It is kept so that the
+	 * SID can be released, and its value freed, even when the adjacency is
+	 * gone or has changed its link-local address.
+	 */
+	bool ctx_valid;
+	ifindex_t ctx_ifindex;
+	struct in6_addr ctx_nh6;
+};
+
 /* Per-area IS-IS SRv6 Data Base (SRv6 DB) */
 struct isis_srv6_db {
 	/* List of SRv6 Locator */
@@ -180,5 +217,21 @@ struct srv6_adjacency *isis_srv6_endx_sid_find(struct isis_adjacency *adj, enum 
 void isis_area_delete_backup_srv6_endx_sids(struct isis_area *area, int level);
 
 int isis_srv6_ifp_up_notify(struct interface *ifp);
+
+/* Manual End.X SID (per circuit and neighbor) */
+void isis_srv6_circuit_init(struct isis_circuit *circuit);
+void isis_srv6_circuit_term(struct isis_circuit *circuit);
+struct isis_srv6_endx_cfg *isis_srv6_endx_cfg_find(const struct isis_circuit *circuit,
+						   const uint8_t *sysid);
+bool isis_srv6_endx_cfg_check(const struct isis_circuit *circuit, const uint8_t *sysid,
+			      const struct in6_addr *sid, char *err, size_t err_size);
+void isis_srv6_endx_cfg_set(struct isis_circuit *circuit, const uint8_t *sysid,
+			    const struct in6_addr *sid);
+void isis_srv6_endx_cfg_unset(struct isis_circuit *circuit, const uint8_t *sysid);
+void isis_srv6_endx_release_ctx(struct isis_area *area, ifindex_t ifindex,
+				const struct in6_addr *nh6);
+void isis_srv6_endx_alloc_failed(struct isis_area *area, const struct srv6_sid_ctx *ctx);
+void isis_srv6_endx_alloc_ok(struct isis_adjacency *adj, const struct in6_addr *sid);
+bool isis_srv6_endx_sid_is_stale(struct isis_adjacency *adj, const struct in6_addr *sid);
 
 #endif /* _FRR_ISIS_SRV6_H */

@@ -684,6 +684,7 @@ void isis_zebra_request_srv6_sid_endx(struct isis_adjacency *adj)
 	struct in6_addr nexthop;
 	struct srv6_sid_ctx ctx = {};
 	struct in6_addr sid_value = {};
+	struct isis_srv6_endx_cfg *cfg;
 	bool ret;
 
 	if (!area || !area->srv6db.srv6_locator)
@@ -698,9 +699,34 @@ void isis_zebra_request_srv6_sid_endx(struct isis_adjacency *adj)
 	ctx.behavior = ZEBRA_SEG6_LOCAL_ACTION_END_X;
 	ctx.nh6 = nexthop;
 	ctx.ifindex = circuit->interface->ifindex;
+
+	/*
+	 * A manually configured End.X SID of the neighbor makes this an explicit
+	 * request. Without it the SID is allocated automatically (zero value).
+	 */
+	cfg = isis_srv6_endx_cfg_find(circuit, adj->sysid);
+	if (cfg) {
+		/*
+		 * The neighbor changed its link-local address or the interface was
+		 * recreated: the SID Manager still holds the manual SID under the old
+		 * context and would refuse the same value for the new one.
+		 */
+		if (cfg->ctx_valid && (cfg->ctx_ifindex != ctx.ifindex ||
+				       !IPV6_ADDR_SAME(&cfg->ctx_nh6, &nexthop)))
+			isis_srv6_endx_release_ctx(area, cfg->ctx_ifindex, &cfg->ctx_nh6);
+
+		sid_value = cfg->sid;
+		cfg->state = ISIS_SRV6_ENDX_CFG_PENDING;
+		cfg->ctx_valid = true;
+		cfg->ctx_ifindex = ctx.ifindex;
+		cfg->ctx_nh6 = nexthop;
+	}
+
 	ret = isis_zebra_request_srv6_sid(&ctx, &sid_value,
 					  area->srv6db.config.srv6_locator_name);
 	if (!ret) {
+		if (cfg)
+			cfg->state = ISIS_SRV6_ENDX_CFG_FAILED;
 		zlog_err("%s: not allocated new End.X SID for IS-IS area %s",
 			 __func__, area->area_tag);
 		return;
@@ -1643,8 +1669,20 @@ static int isis_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 					if (adj->ll_ipv6_count == 0 ||
 					    memcmp(&adj->ll_ipv6_addrs[0],
 						   &ctx.nh6,
-						   sizeof(struct in6_addr)) != 0)
+						   sizeof(struct in6_addr)) != 0 ||
+					    adj->circuit->interface->ifindex != ctx.ifindex)
 						continue;
+
+					/*
+					 * Ignore the answer to a request that a later change of
+					 * the manual End.X SID of the neighbor has superseded.
+					 */
+					if (isis_srv6_endx_sid_is_stale(adj, &sid_addr)) {
+						sr_debug("%s: ignoring stale End.X SID %pI6 for adjacency on %s",
+							 __func__, &sid_addr,
+							 adj->circuit->interface->name);
+						continue;
+					}
 
 					/* Remove old End.X SIDs, if any */
 					for (ALL_LIST_ELEMENTS(adj->srv6_endx_sids,
@@ -1655,6 +1693,7 @@ static int isis_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 					srv6_endx_sid_add_single(adj, false,
 								 NULL,
 								 &sid_addr);
+					isis_srv6_endx_alloc_ok(adj, &sid_addr);
 				}
 			} else {
 				zlog_warn("%s: unsupported behavior %u",
@@ -1671,7 +1710,8 @@ static int isis_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 				 &sid_addr,
 				 srv6_sid_ctx2str(buf, sizeof(buf), &ctx));
 
-			/* Error will be logged by zebra module */
+			/* Reason will be logged by zebra module */
+			isis_srv6_endx_alloc_failed(area, &ctx);
 			break;
 		case ZAPI_SRV6_SID_FAIL_RELEASE:
 			zlog_warn("%s: SRv6 SID %pI6 %s failure to release",

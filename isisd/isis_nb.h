@@ -292,6 +292,10 @@ int lib_interface_isis_mpls_ldp_sync_modify(struct nb_cb_modify_args *args);
 int lib_interface_isis_mpls_holddown_modify(struct nb_cb_modify_args *args);
 int lib_interface_isis_mpls_holddown_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_isis_fast_reroute_level_1_lfa_enable_modify(struct nb_cb_modify_args *args);
+int lib_interface_isis_srv6_end_x_sid_create(struct nb_cb_create_args *args);
+int lib_interface_isis_srv6_end_x_sid_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_isis_srv6_end_x_sid_sid_modify(struct nb_cb_modify_args *args);
+int lib_interface_isis_srv6_end_x_sid_sid_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_isis_fast_reroute_level_1_lfa_exclude_interface_create(
 	struct nb_cb_create_args *args);
 int lib_interface_isis_fast_reroute_level_1_lfa_exclude_interface_destroy(
@@ -524,6 +528,8 @@ void cli_show_ip_isis_mt_ipv6_mgmt(struct vty *vty, const struct lyd_node *dnode
 void cli_show_ip_isis_mt_ipv6_dstsrc(struct vty *vty, const struct lyd_node *dnode,
 				     bool show_defaults);
 void cli_show_ip_isis_frr(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void cli_show_isis_srv6_end_x_sid(struct vty *vty, const struct lyd_node *dnode,
+				  bool show_defaults);
 void cli_show_frr_lfa_exclude_interface(struct vty *vty, const struct lyd_node *dnode,
 					bool show_defaults);
 void cli_show_frr_remote_lfa_max_metric(struct vty *vty, const struct lyd_node *dnode,

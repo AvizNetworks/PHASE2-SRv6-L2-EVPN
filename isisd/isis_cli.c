@@ -3281,6 +3281,81 @@ DEFPY_YANG(isis_lfa, isis_lfa_cmd,
 }
 
 /*
+ * XPath: /frr-interface:lib/interface/frr-isisd:isis/srv6-end-x-sid
+ */
+DEFPY_YANG(isis_srv6_end_x_sid, isis_srv6_end_x_sid_cmd,
+      "isis srv6 end-x neighbor WORD$sysid sid <auto$sid_auto|explicit$sid_explicit X:X::X:X$sid>",
+      "IS-IS routing protocol\n"
+      "Segment Routing over IPv6 (SRv6)\n"
+      "SRv6 End.X SID of an adjacency\n"
+      "Adjacency to a neighbor\n"
+      "System-id of the neighbor (xxxx.xxxx.xxxx)\n"
+      "End.X SID allocation\n"
+      "Allocate the SID automatically (default)\n"
+      "Use a manually configured SID value\n"
+      "SRv6 End.X SID value\n")
+{
+	char xpath[XPATH_MAXLEN];
+	char *key = XSTRDUP(MTYPE_TMP, sysid);
+	char *p;
+
+	/* The system-id is the list key: keep one spelling per neighbor */
+	for (p = key; *p; p++)
+		*p = tolower((unsigned char)*p);
+
+	snprintf(xpath, sizeof(xpath), "./frr-isisd:isis/srv6-end-x-sid[neighbor-system-id='%s']",
+		 key);
+	XFREE(MTYPE_TMP, key);
+
+	if (sid_explicit) {
+		strlcat(xpath, "/sid", sizeof(xpath));
+		nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, sid_str);
+	} else {
+		/* "sid auto" is the absence of an entry */
+		nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	}
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_isis_srv6_end_x_sid, no_isis_srv6_end_x_sid_cmd,
+      "no isis srv6 end-x neighbor WORD$sysid [sid <auto|explicit X:X::X:X>]",
+      NO_STR
+      "IS-IS routing protocol\n"
+      "Segment Routing over IPv6 (SRv6)\n"
+      "SRv6 End.X SID of an adjacency\n"
+      "Adjacency to a neighbor\n"
+      "System-id of the neighbor (xxxx.xxxx.xxxx)\n"
+      "End.X SID allocation\n"
+      "Allocate the SID automatically (default)\n"
+      "Use a manually configured SID value\n"
+      "SRv6 End.X SID value\n")
+{
+	char xpath[XPATH_MAXLEN];
+	char *key = XSTRDUP(MTYPE_TMP, sysid);
+	char *p;
+
+	for (p = key; *p; p++)
+		*p = tolower((unsigned char)*p);
+
+	snprintf(xpath, sizeof(xpath), "./frr-isisd:isis/srv6-end-x-sid[neighbor-system-id='%s']",
+		 key);
+	XFREE(MTYPE_TMP, key);
+
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+void cli_show_isis_srv6_end_x_sid(struct vty *vty, const struct lyd_node *dnode,
+				  bool show_defaults)
+{
+	vty_out(vty, " isis srv6 end-x neighbor %s sid explicit %s\n",
+		yang_dnode_get_string(dnode, "neighbor-system-id"),
+		yang_dnode_get_string(dnode, "sid"));
+}
+
+/*
  * XPath:
  * /frr-interface:lib/interface/frr-isisd:isis/fast-reroute/level-{1,2}/lfa/exclude-interface
  */
@@ -4006,6 +4081,8 @@ void isis_cli_init(void)
 	install_element(INTERFACE_NODE, &no_isis_priority_cmd);
 
 	install_element(INTERFACE_NODE, &isis_lfa_cmd);
+	install_element(INTERFACE_NODE, &isis_srv6_end_x_sid_cmd);
+	install_element(INTERFACE_NODE, &no_isis_srv6_end_x_sid_cmd);
 	install_element(INTERFACE_NODE, &isis_lfa_exclude_interface_cmd);
 	install_element(INTERFACE_NODE, &isis_remote_lfa_cmd);
 	install_element(INTERFACE_NODE, &isis_remote_lfa_max_metric_cmd);
