@@ -969,6 +969,28 @@ module frr-isisd {
         uses interface-config-ti-lfa;
       }
     }
+
+    list srv6-end-x-sid {
+      key "neighbor-system-id";
+      description
+        "Manually assigned SRv6 End.X SIDs of the adjacencies on this
+         circuit, one entry per neighbor. Adjacencies without an entry
+         use automatic SID allocation. Backup End.X SIDs are always
+         allocated automatically.";
+      leaf neighbor-system-id {
+        type system-id;
+        description
+          "System-id of the neighbor that the End.X SID is bound to.";
+      }
+      leaf sid {
+        type inet:ipv6-address;
+        mandatory true;
+        description
+          "Explicit End.X SID. It must belong to the SRv6 locator of
+           the IS-IS instance and lie in the explicit region of the
+           locator's SID format.";
+      }
+    }
   }
 
   grouping adjacency-state {

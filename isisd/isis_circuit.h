@@ -143,6 +143,7 @@ struct isis_circuit {
 	uint8_t metric[ISIS_LEVELS];
 	uint32_t te_metric[ISIS_LEVELS];
 	struct isis_ext_subtlvs *ext; /* Extended parameters (TE + Adj SID */
+	struct list *srv6_endx_cfg;   /* Manual SRv6 End.X SIDs (per neighbor) */
 	int ip_router;		      /* Route IP ? */
 	int is_passive;		      /* Is Passive ? */
 	struct list *mt_settings;     /* IS-IS MT Settings */

@@ -2223,6 +2223,47 @@ static int get_srv6_sid_explicit(struct zebra_srv6_sid **sid, struct srv6_sid_ct
 	if (!locator)
 		locator = loc;
 
+	/*
+	 * An explicit transport (End.X) SID must belong to the locator it is requested
+	 * from, can not be the locator address (the End SID) and needs a SID format, so that
+	 * the explicit and the automatic region of the locator are disjoint.
+	 */
+	if (ctx->behavior == ZEBRA_SEG6_LOCAL_ACTION_END_X) {
+		struct prefix_ipv6 sid_pfx = {};
+
+		if (!locator) {
+			flog_err(EC_ZEBRA_SRV6_LOCATOR_LOOKUP_FAIL,
+				 "%s: invalid SM request arguments: locator not found for End.X SID %pI6",
+				 __func__, sid_value);
+			return -1;
+		}
+
+		sid_pfx.family = AF_INET6;
+		sid_pfx.prefixlen = IPV6_MAX_BITLEN;
+		sid_pfx.prefix = *sid_value;
+
+		if (!prefix_match((struct prefix *)&locator->prefix, (struct prefix *)&sid_pfx)) {
+			flog_err(EC_ZEBRA_SRV6_INVALID_REQUEST,
+				 "%s: invalid SM request arguments: End.X SID %pI6 is outside locator %s (%pFX)",
+				 __func__, sid_value, locator->name, &locator->prefix);
+			return -1;
+		}
+
+		if (IPV6_ADDR_SAME(sid_value, &locator->prefix.prefix)) {
+			flog_err(EC_ZEBRA_SRV6_INVALID_REQUEST,
+				 "%s: invalid SM request arguments: End.X SID %pI6 is the End SID of locator %s",
+				 __func__, sid_value, locator->name);
+			return -1;
+		}
+
+		if (!locator->sid_format) {
+			flog_err(EC_ZEBRA_SRV6_INVALID_REQUEST,
+				 "%s: invalid SM request arguments: explicit End.X SID %pI6 requires a SID format on locator %s",
+				 __func__, sid_value, locator->name);
+			return -1;
+		}
+	}
+
 	/* Check if we already have a SID associated with the provided context */
 	zctx = zebra_srv6_sid_ctx_lookup(ctx, block);
 

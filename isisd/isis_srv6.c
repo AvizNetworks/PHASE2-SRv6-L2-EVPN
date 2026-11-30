@@ -156,6 +156,8 @@ bool isis_srv6_locator_unset(struct isis_area *area)
 	struct isis_srv6_sid *sid;
 	struct srv6_adjacency *sra;
 	struct srv6_sid_ctx ctx = {};
+	struct isis_circuit *circuit;
+	struct isis_srv6_endx_cfg *cfg;
 
 	if (strncmp(area->srv6db.config.srv6_locator_name, "",
 		    sizeof(area->srv6db.config.srv6_locator_name)) == 0) {
@@ -196,7 +198,29 @@ bool isis_srv6_locator_unset(struct isis_area *area)
 		ctx.ifindex = sra->adj->circuit->interface->ifindex;
 		isis_zebra_release_srv6_sid(&ctx, area->srv6db.config.srv6_locator_name);
 
+		/* This context is gone: do not release it a second time below */
+		cfg = isis_srv6_endx_cfg_find(sra->adj->circuit, sra->adj->sysid);
+		if (cfg && cfg->ctx_valid && cfg->ctx_ifindex == ctx.ifindex &&
+		    IPV6_ADDR_SAME(&cfg->ctx_nh6, &sra->nexthop))
+			cfg->ctx_valid = false;
+
 		srv6_endx_sid_del(sra);
+	}
+
+	/*
+	 * Release the manual End.X SIDs that the SID Manager still holds for
+	 * adjacencies that are currently down, so that their values are free
+	 * again.
+	 */
+	frr_each (isis_circuit_list, &area->circuit_list, circuit) {
+		if (!circuit->srv6_endx_cfg)
+			continue;
+		for (ALL_LIST_ELEMENTS_RO(circuit->srv6_endx_cfg, node, cfg)) {
+			if (cfg->ctx_valid)
+				isis_srv6_endx_release_ctx(area, cfg->ctx_ifindex, &cfg->ctx_nh6);
+			cfg->ctx_valid = false;
+			cfg->state = ISIS_SRV6_ENDX_CFG_PENDING;
+		}
 	}
 
 	/* Inform Zebra that we are releasing the SRv6 locator */
@@ -572,6 +596,430 @@ static int srv6_adj_ip_disabled(struct isis_adjacency *adj, int family, bool glo
 	return 0;
 }
 
+/* --- Manually configured SRv6 End.X SIDs (per circuit and neighbor) --- */
+
+DEFINE_MTYPE_STATIC(ISISD, ISIS_SRV6_ENDX_CFG, "ISIS SRv6 End.X SID configuration");
+
+/* SID Manager context reference, used to remember what has to be released */
+struct endx_ctx_ref {
+	bool valid;
+	ifindex_t ifindex;
+	struct in6_addr nh6;
+};
+
+static void endx_cfg_free(void *val)
+{
+	XFREE(MTYPE_ISIS_SRV6_ENDX_CFG, val);
+}
+
+void isis_srv6_circuit_init(struct isis_circuit *circuit)
+{
+	circuit->srv6_endx_cfg = list_new();
+	circuit->srv6_endx_cfg->del = endx_cfg_free;
+}
+
+void isis_srv6_circuit_term(struct isis_circuit *circuit)
+{
+	if (circuit->srv6_endx_cfg)
+		list_delete(&circuit->srv6_endx_cfg);
+}
+
+struct isis_srv6_endx_cfg *isis_srv6_endx_cfg_find(const struct isis_circuit *circuit,
+						   const uint8_t *sysid)
+{
+	struct isis_srv6_endx_cfg *cfg;
+	struct listnode *node;
+
+	if (!circuit || !circuit->srv6_endx_cfg)
+		return NULL;
+
+	for (ALL_LIST_ELEMENTS_RO(circuit->srv6_endx_cfg, node, cfg))
+		if (memcmp(cfg->neighbor_sysid, sysid, ISIS_SYS_ID_LEN) == 0)
+			return cfg;
+
+	return NULL;
+}
+
+/**
+ * Ask the SID Manager to release the End.X SID bound to an adjacency
+ * identity (interface and neighbor link-local address).
+ *
+ * @param area		IS-IS area
+ * @param ifindex	Interface of the adjacency
+ * @param nh6		Link-local address of the neighbor
+ */
+void isis_srv6_endx_release_ctx(struct isis_area *area, ifindex_t ifindex,
+				const struct in6_addr *nh6)
+{
+	struct srv6_sid_ctx ctx = {};
+
+	if (!area || area->srv6db.config.srv6_locator_name[0] == '\0')
+		return;
+
+	ctx.behavior = ZEBRA_SEG6_LOCAL_ACTION_END_X;
+	ctx.nh6 = *nh6;
+	ctx.ifindex = ifindex;
+	isis_zebra_release_srv6_sid(&ctx, area->srv6db.config.srv6_locator_name);
+}
+
+/**
+ * Check that a SID can be configured as the manual End.X SID of a neighbor.
+ *
+ * Only checks that need no SID Manager are done here. The SID Manager
+ * enforces the rest (SID format, explicit region, ownership by other
+ * protocols) when the SID is requested.
+ *
+ * @param circuit	Circuit the neighbor is reached through (may be NULL)
+ * @param sysid		System-id of the neighbor
+ * @param sid		SID to be configured
+ * @param err		Buffer for the error message
+ * @param err_size	Size of the buffer
+ *
+ * @return true if the SID is acceptable, false (and err set) otherwise
+ */
+bool isis_srv6_endx_cfg_check(const struct isis_circuit *circuit, const uint8_t *sysid,
+			      const struct in6_addr *sid, char *err, size_t err_size)
+{
+	struct isis *isis;
+	struct isis_area *area;
+	struct isis_circuit *c;
+	struct isis_srv6_endx_cfg *cfg;
+	struct isis_srv6_sid *end_sid;
+	struct listnode *node;
+
+	if (IN6_IS_ADDR_UNSPECIFIED(sid) || IN6_IS_ADDR_MULTICAST(sid)) {
+		snprintfrr(err, err_size, "SID %pI6 is not a valid unicast SID", sid);
+		return false;
+	}
+
+	/* The SID must be inside the locator and must not be the End SID */
+	if (circuit && circuit->area && circuit->area->srv6db.srv6_locator) {
+		struct srv6_locator *loc = circuit->area->srv6db.srv6_locator;
+		struct prefix_ipv6 sid_pfx = {};
+
+		sid_pfx.family = AF_INET6;
+		sid_pfx.prefixlen = IPV6_MAX_BITLEN;
+		sid_pfx.prefix = *sid;
+		if (!prefix_match((struct prefix *)&loc->prefix, (struct prefix *)&sid_pfx)) {
+			snprintfrr(err, err_size, "SID %pI6 is outside locator %s (%pFX)", sid,
+				   loc->name, &loc->prefix);
+			return false;
+		}
+
+		for (ALL_LIST_ELEMENTS_RO(circuit->area->srv6db.srv6_sids, node, end_sid))
+			if (IPV6_ADDR_SAME(&end_sid->sid, sid)) {
+				snprintfrr(err, err_size, "SID %pI6 is the End SID of this node",
+					   sid);
+				return false;
+			}
+	}
+
+	/* The SID must not be the manual End.X SID of another neighbor */
+	frr_each (isis_instance_list, &im->isis, isis) {
+		frr_each (isis_area_list, &isis->area_list, area) {
+			frr_each (isis_circuit_list, &area->circuit_list, c) {
+				if (!c->srv6_endx_cfg)
+					continue;
+				for (ALL_LIST_ELEMENTS_RO(c->srv6_endx_cfg, node, cfg)) {
+					if (c == circuit &&
+					    !memcmp(cfg->neighbor_sysid, sysid, ISIS_SYS_ID_LEN))
+						continue;
+					if (IPV6_ADDR_SAME(&cfg->sid, sid)) {
+						snprintfrr(err, err_size,
+							   "SID %pI6 is already the End.X SID of neighbor %pSY on interface %s",
+							   sid, cfg->neighbor_sysid,
+							   c->interface ? c->interface->name : "?");
+						return false;
+					}
+				}
+			}
+		}
+	}
+
+	return true;
+}
+
+/**
+ * Re-evaluate the End.X SID of the live adjacencies of a neighbor after its
+ * configuration changed.
+ *
+ * The End.X SID currently installed (if any) is removed together with its
+ * SID Manager context before the new request is sent, so that a switch
+ * between manual and automatic, or between two manual values, never leaves
+ * the old value behind or reuses the old SID Manager context. Both messages
+ * travel on the same session and are processed in order.
+ *
+ * @param circuit	Circuit of the neighbor
+ * @param sysid		System-id of the neighbor
+ * @param saved		SID Manager context of the previous request, if any
+ */
+static void endx_resync(struct isis_circuit *circuit, const uint8_t *sysid,
+			const struct endx_ctx_ref *saved)
+{
+	struct isis_area *area = circuit->area;
+	struct isis_adjacency *adj;
+	struct srv6_adjacency *sra;
+	struct listnode *node, *nnode;
+	struct endx_ctx_ref released = {};
+	bool saved_done = false;
+
+	if (!area || !area->srv6db.srv6_locator)
+		return;
+
+	frr_each (isis_area_adj_list, &area->adjacency_list, adj) {
+		ifindex_t ifindex;
+		bool had_sid, is_saved;
+
+		if (adj->circuit != circuit || memcmp(adj->sysid, sysid, ISIS_SYS_ID_LEN) != 0)
+			continue;
+		if (adj->adj_state != ISIS_ADJ_UP || !adj->ll_ipv6_count)
+			continue;
+
+		ifindex = circuit->interface->ifindex;
+		had_sid = listcount(adj->srv6_endx_sids) > 0;
+		is_saved = saved && saved->valid && saved->ifindex == ifindex &&
+			   IPV6_ADDR_SAME(&saved->nh6, &adj->ll_ipv6_addrs[0]);
+
+		for (ALL_LIST_ELEMENTS(adj->srv6_endx_sids, node, nnode, sra))
+			srv6_endx_sid_del(sra);
+
+		/*
+		 * Both adjacencies of a point-to-point level-1-2 neighbor share
+		 * one SID Manager context: release it only once.
+		 */
+		if ((had_sid || is_saved) &&
+		    !(released.valid && released.ifindex == ifindex &&
+		      IPV6_ADDR_SAME(&released.nh6, &adj->ll_ipv6_addrs[0]))) {
+			isis_srv6_endx_release_ctx(area, ifindex, &adj->ll_ipv6_addrs[0]);
+			released.valid = true;
+			released.ifindex = ifindex;
+			released.nh6 = adj->ll_ipv6_addrs[0];
+		}
+		if (is_saved)
+			saved_done = true;
+
+		isis_zebra_request_srv6_sid_endx(adj);
+	}
+
+	/* The previous context belongs to an adjacency that is not up */
+	if (saved && saved->valid && !saved_done)
+		isis_srv6_endx_release_ctx(area, saved->ifindex, &saved->nh6);
+
+	lsp_regenerate_schedule(area, area->is_type, 0);
+}
+
+/**
+ * Configure (or change) the manual End.X SID of a neighbor.
+ *
+ * @param circuit	Circuit of the neighbor
+ * @param sysid		System-id of the neighbor
+ * @param sid		SID to be used
+ */
+void isis_srv6_endx_cfg_set(struct isis_circuit *circuit, const uint8_t *sysid,
+			    const struct in6_addr *sid)
+{
+	struct isis_srv6_endx_cfg *cfg = isis_srv6_endx_cfg_find(circuit, sysid);
+	struct endx_ctx_ref saved = {};
+
+	if (cfg) {
+		if (IPV6_ADDR_SAME(&cfg->sid, sid))
+			return;
+		saved.valid = cfg->ctx_valid;
+		saved.ifindex = cfg->ctx_ifindex;
+		saved.nh6 = cfg->ctx_nh6;
+	} else {
+		cfg = XCALLOC(MTYPE_ISIS_SRV6_ENDX_CFG, sizeof(*cfg));
+		memcpy(cfg->neighbor_sysid, sysid, ISIS_SYS_ID_LEN);
+		listnode_add(circuit->srv6_endx_cfg, cfg);
+	}
+
+	cfg->sid = *sid;
+	cfg->state = ISIS_SRV6_ENDX_CFG_PENDING;
+	cfg->ctx_valid = false;
+
+	endx_resync(circuit, sysid, &saved);
+}
+
+/**
+ * Remove the manual End.X SID of a neighbor: the neighbor goes back to an
+ * automatically allocated End.X SID.
+ *
+ * @param circuit	Circuit of the neighbor
+ * @param sysid		System-id of the neighbor
+ */
+void isis_srv6_endx_cfg_unset(struct isis_circuit *circuit, const uint8_t *sysid)
+{
+	struct isis_srv6_endx_cfg *cfg = isis_srv6_endx_cfg_find(circuit, sysid);
+	struct endx_ctx_ref saved = {};
+
+	if (!cfg)
+		return;
+
+	saved.valid = cfg->ctx_valid;
+	saved.ifindex = cfg->ctx_ifindex;
+	saved.nh6 = cfg->ctx_nh6;
+
+	listnode_delete(circuit->srv6_endx_cfg, cfg);
+	XFREE(MTYPE_ISIS_SRV6_ENDX_CFG, cfg);
+
+	endx_resync(circuit, sysid, &saved);
+}
+
+/**
+ * The SID Manager refused an End.X SID request. Record it on the manual
+ * configuration of the neighbor so that it is visible to the operator.
+ * No End.X SID is advertised for the neighbor and there is no fallback to
+ * an automatic SID: the operator asked for a specific value.
+ *
+ * @param area	IS-IS area
+ * @param ctx	Context of the refused request
+ */
+void isis_srv6_endx_alloc_failed(struct isis_area *area, const struct srv6_sid_ctx *ctx)
+{
+	struct isis_adjacency *adj;
+	struct isis_srv6_endx_cfg *cfg;
+
+	if (ctx->behavior != ZEBRA_SEG6_LOCAL_ACTION_END_X)
+		return;
+
+	frr_each (isis_area_adj_list, &area->adjacency_list, adj) {
+		if (!adj->ll_ipv6_count || adj->circuit->interface->ifindex != ctx->ifindex ||
+		    !IPV6_ADDR_SAME(&adj->ll_ipv6_addrs[0], &ctx->nh6))
+			continue;
+
+		cfg = isis_srv6_endx_cfg_find(adj->circuit, adj->sysid);
+		if (!cfg)
+			continue;
+
+		cfg->state = ISIS_SRV6_ENDX_CFG_FAILED;
+		/* Nothing is held by the SID Manager for a refused request */
+		cfg->ctx_valid = false;
+		zlog_warn("ISIS-SRv6 (%s): End.X SID %pI6 of neighbor %pSY on %s was refused by the SID Manager, no End.X SID is advertised (see the zebra log for the reason)",
+			  area->area_tag, &cfg->sid, adj->sysid, adj->circuit->interface->name);
+	}
+}
+
+/**
+ * True if a SID granted by the SID Manager does not match the manual
+ * configuration of the adjacency any more, i.e. the notification belongs to
+ * a request that was superseded by a configuration change.
+ */
+bool isis_srv6_endx_sid_is_stale(struct isis_adjacency *adj, const struct in6_addr *sid)
+{
+	struct isis_srv6_endx_cfg *cfg = isis_srv6_endx_cfg_find(adj->circuit, adj->sysid);
+
+	return cfg && !IPV6_ADDR_SAME(&cfg->sid, sid);
+}
+
+/**
+ * Record that the End.X SID of an adjacency was granted.
+ */
+void isis_srv6_endx_alloc_ok(struct isis_adjacency *adj, const struct in6_addr *sid)
+{
+	struct isis_srv6_endx_cfg *cfg = isis_srv6_endx_cfg_find(adj->circuit, adj->sysid);
+
+	if (cfg && IPV6_ADDR_SAME(&cfg->sid, sid))
+		cfg->state = ISIS_SRV6_ENDX_CFG_ALLOCATED;
+}
+
+/*
+ * The circuit leaves its area (or is deleted): hand the manual End.X SIDs
+ * back to the SID Manager so that their values do not stay reserved. The
+ * configuration itself is kept.
+ */
+static int srv6_circuit_del(struct isis_circuit *circuit)
+{
+	struct isis_srv6_endx_cfg *cfg;
+	struct listnode *node;
+
+	if (!circuit->area || !circuit->srv6_endx_cfg)
+		return 0;
+
+	for (ALL_LIST_ELEMENTS_RO(circuit->srv6_endx_cfg, node, cfg)) {
+		if (cfg->ctx_valid)
+			isis_srv6_endx_release_ctx(circuit->area, cfg->ctx_ifindex, &cfg->ctx_nh6);
+		cfg->ctx_valid = false;
+		cfg->state = ISIS_SRV6_ENDX_CFG_PENDING;
+	}
+
+	return 0;
+}
+
+static const char *endx_cfg_state2str(enum isis_srv6_endx_cfg_state state)
+{
+	switch (state) {
+	case ISIS_SRV6_ENDX_CFG_PENDING:
+		return "pending";
+	case ISIS_SRV6_ENDX_CFG_ALLOCATED:
+		return "allocated";
+	case ISIS_SRV6_ENDX_CFG_FAILED:
+		return "failed";
+	}
+
+	return "unknown";
+}
+
+DEFUN(show_srv6_endx, show_srv6_endx_cmd,
+      "show " PROTO_NAME " segment-routing srv6 end-x",
+      SHOW_STR
+      PROTO_HELP
+      "Segment-Routing\n"
+      "Segment-Routing over IPv6 (SRv6)\n"
+      "SRv6 End.X SIDs of the adjacencies\n")
+{
+	struct isis_area *area;
+	struct isis *isis;
+	struct isis_circuit *circuit;
+	struct isis_srv6_endx_cfg *cfg;
+	struct srv6_adjacency *sra;
+	struct listnode *node;
+	struct ttable *tt;
+	char *table;
+
+	tt = ttable_new(&ttable_styles[TTSTYLE_BLANK]);
+	ttable_add_row(tt, "Area|Interface|Neighbor|SID|Mode|State");
+	tt->style.cell.rpad = 2;
+	tt->style.corner = '+';
+	ttable_restyle(tt);
+	ttable_rowseps(tt, 0, BOTTOM, true, '-');
+
+	frr_each (isis_instance_list, &im->isis, isis) {
+		frr_each (isis_area_list, &isis->area_list, area) {
+			if (!area->srv6db.config.enabled)
+				continue;
+
+			/* Manual SIDs, also those without a live adjacency */
+			frr_each (isis_circuit_list, &area->circuit_list, circuit) {
+				if (!circuit->srv6_endx_cfg)
+					continue;
+				for (ALL_LIST_ELEMENTS_RO(circuit->srv6_endx_cfg, node, cfg))
+					ttable_add_row(tt, "%s|%s|%pSY|%pI6|manual|%s",
+						       area->area_tag, circuit->interface->name,
+						       cfg->neighbor_sysid, &cfg->sid,
+						       endx_cfg_state2str(cfg->state));
+			}
+
+			/* Automatic SIDs of the adjacencies without a manual entry */
+			for (ALL_LIST_ELEMENTS_RO(area->srv6db.srv6_endx_sids, node, sra)) {
+				if (isis_srv6_endx_cfg_find(sra->adj->circuit, sra->adj->sysid))
+					continue;
+				ttable_add_row(tt, "%s|%s|%pSY|%pI6|auto|allocated", area->area_tag,
+					       sra->adj->circuit->interface->name, sra->adj->sysid,
+					       &sra->sid);
+			}
+		}
+	}
+
+	if (tt->nrows > 1) {
+		table = ttable_dump(tt, "\n");
+		vty_out(vty, "%s\n", table);
+		XFREE(MTYPE_TMP_TTABLE, table);
+	}
+	ttable_del(tt);
+
+	return CMD_SUCCESS;
+}
+
 /**
  * Show Segment Routing over IPv6 (SRv6) Node.
  *
@@ -795,11 +1243,13 @@ void isis_srv6_area_term(struct isis_area *area)
 void isis_srv6_init(void)
 {
 	install_element(VIEW_NODE, &show_srv6_node_cmd);
+	install_element(VIEW_NODE, &show_srv6_endx_cmd);
 
 	/* Register hooks. */
 	hook_register(isis_adj_state_change_hook, srv6_adj_state_change);
 	hook_register(isis_adj_ip_enabled_hook, srv6_adj_ip_enabled);
 	hook_register(isis_adj_ip_disabled_hook, srv6_adj_ip_disabled);
+	hook_register(isis_circuit_del_hook, srv6_circuit_del);
 }
 
 /**
@@ -811,4 +1261,5 @@ void isis_srv6_term(void)
 	hook_unregister(isis_adj_state_change_hook, srv6_adj_state_change);
 	hook_unregister(isis_adj_ip_enabled_hook, srv6_adj_ip_enabled);
 	hook_unregister(isis_adj_ip_disabled_hook, srv6_adj_ip_disabled);
+	hook_unregister(isis_circuit_del_hook, srv6_circuit_del);
 }

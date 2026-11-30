@@ -4924,3 +4924,67 @@ int lib_interface_isis_fast_reroute_level_2_ti_lfa_link_fallback_modify(
 
 	return NB_OK;
 }
+
+/*
+ * XPath: /frr-interface:lib/interface/frr-isisd:isis/srv6-end-x-sid
+ */
+int lib_interface_isis_srv6_end_x_sid_create(struct nb_cb_create_args *args)
+{
+	return NB_OK;
+}
+
+int lib_interface_isis_srv6_end_x_sid_destroy(struct nb_cb_destroy_args *args)
+{
+	struct isis_circuit *circuit;
+	uint8_t sysid[ISIS_SYS_ID_LEN];
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	circuit = nb_running_get_entry(args->dnode, NULL, true);
+	if (!sysid2buff(sysid, yang_dnode_get_string(args->dnode, "neighbor-system-id")))
+		return NB_ERR;
+
+	isis_srv6_endx_cfg_unset(circuit, sysid);
+
+	return NB_OK;
+}
+
+/*
+ * XPath: /frr-interface:lib/interface/frr-isisd:isis/srv6-end-x-sid/sid
+ */
+int lib_interface_isis_srv6_end_x_sid_sid_modify(struct nb_cb_modify_args *args)
+{
+	struct isis_circuit *circuit;
+	struct in6_addr sid;
+	uint8_t sysid[ISIS_SYS_ID_LEN];
+
+	if (!sysid2buff(sysid, yang_dnode_get_string(args->dnode, "../neighbor-system-id")))
+		return NB_ERR_VALIDATION;
+
+	yang_dnode_get_ipv6(&sid, args->dnode, NULL);
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		/* The circuit does not exist yet when it is created in the same transaction */
+		circuit = nb_running_get_entry(args->dnode, NULL, false);
+		if (!isis_srv6_endx_cfg_check(circuit, sysid, &sid, args->errmsg, args->errmsg_len))
+			return NB_ERR_VALIDATION;
+		break;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		break;
+	case NB_EV_APPLY:
+		circuit = nb_running_get_entry(args->dnode, NULL, true);
+		isis_srv6_endx_cfg_set(circuit, sysid, &sid);
+		break;
+	}
+
+	return NB_OK;
+}
+
+int lib_interface_isis_srv6_end_x_sid_sid_destroy(struct nb_cb_destroy_args *args)
+{
+	/* The entry is removed by the destroy callback of the list */
+	return NB_OK;
+}

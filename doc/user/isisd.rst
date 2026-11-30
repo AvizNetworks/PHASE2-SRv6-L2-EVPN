@@ -871,6 +871,43 @@ data plane (SRv6) as per RFC 9352.
 
    Show detailed information about all learned SRv6 Nodes.
 
+.. clicmd:: isis srv6 end-x neighbor SYSID sid <auto|explicit X:X::X:X>
+   :daemon: isisd
+
+   Interface command. Select how the End.X SID of the adjacency to the neighbor
+   with the given system-id is assigned. With ``auto`` (the default) IS-IS
+   requests a SID from the SID Manager when the adjacency comes up. With
+   ``explicit`` the given SID is used instead.
+
+   An explicit End.X SID must
+
+   - belong to the locator of the IS-IS instance and not be its End SID,
+   - lie in the explicit region of the locator's SID format (for example the
+     ELIB range ``0xfe00-0xfeff`` of ``usid-f3216``), so the locator must be
+     configured with a SID format, and
+   - not be used by any other SID (another End.X SID, a service SID, ...).
+
+   The first two conditions that IS-IS can evaluate are checked when the
+   command is entered. The others are checked by the SID Manager when the SID
+   is requested. A refused SID is logged, shown with state ``failed`` by
+   ``show isis segment-routing srv6 end-x``, and no End.X SID is advertised
+   for the neighbor: there is no fallback to an automatic SID.
+
+   The assignment survives adjacency flaps. Backup End.X SIDs are always
+   allocated automatically. ``no isis srv6 end-x neighbor SYSID`` (or ``sid
+   auto``) returns the adjacency to an automatically allocated SID.
+
+   .. code-block:: frr
+
+      interface eth0
+       ip router isis CORE
+       isis srv6 end-x neighbor 0000.0000.0002 sid explicit fcbb:bbbb:1:fe10::
+
+.. clicmd:: show isis segment-routing srv6 end-x
+
+   Show the End.X SIDs of the adjacencies, how they were assigned (manual or
+   auto) and, for manual ones, whether the SID Manager granted them.
+
 Debugging ISIS
 ==============
 
